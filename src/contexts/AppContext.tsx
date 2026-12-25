@@ -7,6 +7,11 @@ interface AppContextValue {
   loadingData: boolean;
   dataset: AppDataset;
   signIn: (email: string, password: string) => Promise<AuthSession>;
+  initializeWorkspaceAdmin: (payload: {
+    full_name: string;
+    email: string;
+    password: string;
+  }) => Promise<AuthSession>;
   signOut: () => Promise<void>;
   refreshData: () => Promise<void>;
   updateAvatar: (avatarUrl: string | null) => Promise<void>;
@@ -72,6 +77,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [loadDatasetForSession]
   );
 
+  const initializeWorkspaceAdmin = useCallback(
+    async (payload: { full_name: string; email: string; password: string }) => {
+      const s = await dataService.initializeWorkspaceAdmin(payload);
+      setSession(s);
+      await loadDatasetForSession(s);
+      return s;
+    },
+    [loadDatasetForSession]
+  );
+
   const signOut = useCallback(async () => {
     await dataService.signOut();
     setSession(null);
@@ -99,6 +114,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         loadingData,
         dataset,
         signIn,
+        initializeWorkspaceAdmin,
         signOut,
         refreshData,
         updateAvatar,

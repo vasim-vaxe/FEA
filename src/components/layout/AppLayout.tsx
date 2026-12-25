@@ -23,7 +23,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
-import { isSupabaseConfigured } from '../../lib/supabase';
+import { isFirebaseConfigured } from '../../lib/firebase';
 import { resetDemoStore } from '../../services/dataService';
 import { useToast } from '../../contexts/ToastContext';
 
@@ -444,7 +444,7 @@ export function AppLayout() {
                     </p>
                     <p className="text-[11px] text-[#64748B] truncate">
                       {isAdmin ? 'Administrator' : session.employee?.employee_code} •{' '}
-                      {isSupabaseConfigured ? 'Supabase' : 'Demo Mode'}
+                      {isFirebaseConfigured ? 'Firebase' : 'Demo Mode'}
                     </p>
                   </div>
 
@@ -459,7 +459,7 @@ export function AppLayout() {
                     Settings
                   </button>
 
-                  {!isSupabaseConfigured && (
+                  {!isFirebaseConfigured && (
                     <button
                       onClick={handleResetDemo}
                       className="w-full px-3 py-2.5 text-left text-xs text-[#111827] hover:bg-[#F8FAFC] flex items-center gap-2"

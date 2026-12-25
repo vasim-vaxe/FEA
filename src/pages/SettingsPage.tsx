@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Check, X, Plus, Search, Camera, Trash2 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { useToast } from '../contexts/ToastContext';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { isFirebaseConfigured } from '../lib/firebase';
 import { dataService } from '../services/dataService';
 import type { LeaveType } from '../types/database';
 import { StatusBadge } from '../components/ui/StatusBadge';
@@ -424,7 +424,7 @@ export function SettingsPage() {
             <div className="flex justify-between py-2">
               <span className="text-[#64748B]">Backend Mode</span>
               <span className="font-medium text-[#111827]">
-                {isSupabaseConfigured ? 'Supabase PostgreSQL (Connected)' : 'Demo Mode (Local Storage)'}
+                {isFirebaseConfigured ? 'Firebase Auth & Cloud Firestore (Connected)' : 'Demo Mode (Local Storage)'}
               </span>
             </div>
           </div>

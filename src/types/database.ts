@@ -11,6 +11,7 @@ export interface Profile {
   email: string;
   full_name: string;
   role: UserRole;
+  employee_id?: string | null;
   avatar_url?: string | null;
   created_at: string;
   updated_at: string;
@@ -78,6 +79,8 @@ export interface ProductionEntry {
   id: string;
   employee_id: string;
   project_id: string;
+  project_code?: string;
+  project_name?: string;
   work_date: string; // YYYY-MM-DD
   tons_completed: number;
   category: WorkCategory;
@@ -97,6 +100,7 @@ export interface ProductionEntry {
 export interface ProductionApproval {
   id: string;
   production_entry_id: string;
+  employee_id?: string;
   action: 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'RESUBMITTED';
   previous_status?: ProductionStatus | null;
   new_status: ProductionStatus;

@@ -1,0 +1,826 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: system
+    // Document ID: meta (singleton bootstrap lock)
+    // Fields:
+    //   - initialized: bool (required, must be true) - workspace setup flag
+    //   - admin_uid: string (required, == request.auth.uid, 1..128) - first admin UID (immutable)
+    //   - created_at: string (required, ISO 8601 timestamp) - setup timestamp (immutable)
+    //
+    // Collection: profiles
+    // Document ID: {uid} (Firebase Auth UID)
+    // Fields:
+    //   - id: string (required, == uid, 1..128, immutable)
+    //   - email: string (required, valid email, <= 254, immutable)
+    //   - full_name: string (required, 1..120)
+    //   - role: string (required, 'admin' | 'employee', immutable on update)
+    //   - employee_id: string | null (optional, 1..64 when string; O(1) link for security rules)
+    //   - avatar_url: string | null (optional, <= 500000 chars, https/http or base64 image data URL)
+    //   - created_at: string (required, ISO 8601 timestamp, immutable)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: employees
+    // Document ID: {employeeId} (e.g., emp-xxxxxxxx)
+    // Fields:
+    //   - id: string (required, == employeeId, 1..64, immutable)
+    //   - profile_id: string | null (required key, 1..128 when string)
+    //   - employee_code: string (required, 1..32, immutable)
+    //   - full_name: string (required, 1..120)
+    //   - email: string (required, valid email, <= 254, immutable)
+    //   - phone: string (required, 1..32)
+    //   - designation: string (required, 1..80)
+    //   - joining_date: string (required, YYYY-MM-DD)
+    //   - shift_start_time: string (required, HH:mm or HH:mm:ss)
+    //   - shift_end_time: string (required, HH:mm or HH:mm:ss)
+    //   - status: string (required, 'active' | 'inactive')
+    //   - created_at: string (required, ISO 8601 timestamp, immutable)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: team_roster
+    // Document ID: {employeeId} (non-PII team leaderboard projection)
+    // Fields:
+    //   - id: string (required, == employeeId, 1..64, immutable)
+    //   - employee_code: string (required, 1..32, immutable)
+    //   - full_name: string (required, 1..120)
+    //   - designation: string (required, 1..80)
+    //   - status: string (required, 'active' | 'inactive')
+    //   - avatar_url: string | null (optional, <= 500000 chars)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: projects
+    // Document ID: {projectId} (e.g., proj-xxxxxxxx)
+    // Fields:
+    //   - id: string (required, == projectId, 1..64, immutable)
+    //   - project_code: string (required, 1..32, immutable)
+    //   - name: string (required, 1..160)
+    //   - client_name: string (required, 1..160)
+    //   - location: string | null (optional, <= 200)
+    //   - description: string | null (optional, <= 2000)
+    //   - estimated_tons: number (required, 0..10000000)
+    //   - start_date: string (required, YYYY-MM-DD)
+    //   - end_date: string | null (optional, YYYY-MM-DD, >= start_date when present)
+    //   - status: string (required, 'active' | 'on_hold' | 'completed' | 'archived')
+    //   - created_by: string | null (optional, 1..128, immutable)
+    //   - created_at: string (required, ISO 8601 timestamp, immutable)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: employee_projects
+    // Document ID: {epId} (${employee_id}__${project_id})
+    // Fields:
+    //   - id: string (required, == epId and employee_id + '__' + project_id, immutable)
+    //   - employee_id: string (required, 1..64, immutable)
+    //   - project_id: string (required, 1..64, immutable)
+    //   - assigned_at: string (required, ISO 8601 timestamp, immutable)
+    //   - assigned_by: string | null (optional, 1..128)
+    //   - is_active: bool (required)
+    //
+    // Collection: attendance
+    // Document ID: {attId} (${employee_id}__${work_date})
+    // Fields:
+    //   - id: string (required, == attId and employee_id + '__' + work_date, immutable)
+    //   - employee_id: string (required, 1..64, immutable)
+    //   - work_date: string (required, YYYY-MM-DD, immutable)
+    //   - check_in_at: string (required, ISO 8601 timestamp)
+    //   - check_out_at: string | null (optional, ISO 8601 timestamp)
+    //   - break_minutes: number (required, 0..480)
+    //   - total_working_minutes: number (required, 0..1440)
+    //   - is_late: bool (required)
+    //   - late_minutes: number (required, 0..1440)
+    //   - is_early_departure: bool (required)
+    //   - early_departure_minutes: number (required, 0..1440)
+    //   - notes: string | null (optional, <= 500)
+    //   - created_at: string (required, ISO 8601 timestamp, immutable)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: production_entries
+    // Document ID: {entryId} (e.g., prod-xxxxxxxx)
+    // Fields:
+    //   - id: string (required, == entryId, 1..64, immutable)
+    //   - employee_id: string (required, 1..64, immutable)
+    //   - project_id: string (required, 1..64)
+    //   - project_code: string | null (optional, 1..32)
+    //   - project_name: string | null (optional, 1..160)
+    //   - work_date: string (required, YYYY-MM-DD)
+    //   - tons_completed: number (required, > 0 and <= 500)
+    //   - category: string (required, 'Beam' | 'Column' | 'Slab' | 'Footing' | 'Staircase' | 'Other')
+    //   - description: string (required, 1..2000)
+    //   - attachment_url: string | null (optional, <= 2048, https/http)
+    //   - attachment_name: string | null (optional, <= 255)
+    //   - status: string (required, 'PENDING' | 'APPROVED' | 'REJECTED')
+    //   - rejection_reason: string | null (optional, <= 1000)
+    //   - revision_number: int (required, 1..1000)
+    //   - submitted_at: string (required, ISO 8601 timestamp)
+    //   - reviewed_at: string | null (optional, ISO 8601 timestamp)
+    //   - reviewed_by: string | null (optional, 1..128)
+    //   - created_at: string (required, ISO 8601 timestamp, immutable)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: production_approvals
+    // Document ID: {approvalId} (e.g., pa-xxxxxxxx, strictly immutable history)
+    // Fields:
+    //   - id: string (required, == approvalId, 1..64)
+    //   - production_entry_id: string (required, 1..64)
+    //   - employee_id: string (required, 1..64)
+    //   - action: string (required, 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'RESUBMITTED')
+    //   - previous_status: string | null (optional, 'PENDING' | 'APPROVED' | 'REJECTED')
+    //   - new_status: string (required, 'PENDING' | 'APPROVED' | 'REJECTED')
+    //   - tons_snapshot: number (required, > 0 and <= 500)
+    //   - reason: string | null (optional, <= 1000)
+    //   - acted_by: string (required, == request.auth.uid, 1..128)
+    //   - acted_by_name: string | null (optional, <= 120)
+    //   - acted_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: leave_requests
+    // Document ID: {leaveId} (e.g., lv-xxxxxxxx)
+    // Fields:
+    //   - id: string (required, == leaveId, 1..64, immutable)
+    //   - employee_id: string (required, 1..64, immutable)
+    //   - leave_type: string (required, 'Casual' | 'Sick' | 'Earned' | 'Unpaid', immutable)
+    //   - start_date: string (required, YYYY-MM-DD, immutable)
+    //   - end_date: string (required, YYYY-MM-DD, >= start_date, immutable)
+    //   - reason: string (required, 1..1000, immutable)
+    //   - status: string (required, 'PENDING' | 'APPROVED' | 'REJECTED')
+    //   - admin_remarks: string | null (optional, <= 1000)
+    //   - reviewed_by: string | null (optional, 1..128)
+    //   - reviewed_at: string | null (optional, ISO 8601 timestamp)
+    //   - created_at: string (required, ISO 8601 timestamp, immutable)
+    //   - updated_at: string (required, ISO 8601 timestamp)
+    //
+    // Collection: audit_logs
+    // Document ID: {logId} (e.g., aud-xxxxxxxx, strictly append-only)
+    // Fields:
+    //   - id: string (required, == logId, 1..64)
+    //   - actor_id: string (required, == request.auth.uid, 1..128)
+    //   - actor_name: string (required, 1..120)
+    //   - actor_role: string (required, 'admin' | 'employee')
+    //   - action: string (required, 1..80)
+    //   - entity_type: string (required, 1..64)
+    //   - entity_id: string (required, 1..128)
+    //   - details: map (required, <= 25 keys)
+    //   - created_at: string (required, ISO 8601 timestamp)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string &&
+             val.size() >= minLen &&
+             val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() > 0 &&
+             url.size() <= 2048 &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidAvatarUrl(url) {
+      return url is string &&
+             url.size() > 0 &&
+             url.size() <= 500000 &&
+             (
+               url.matches("^https://.*") ||
+               url.matches("^http://.*") ||
+               url.matches("^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$")
+             );
+    }
+
+    function isValidIsoTimestamp(ts) {
+      return ts is string &&
+             ts.size() >= 20 &&
+             ts.size() <= 40 &&
+             ts.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$");
+    }
+
+    function isValidDateOnly(dateStr) {
+      return dateStr is string &&
+             dateStr.size() == 10 &&
+             dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidTimeOnly(timeStr) {
+      return timeStr is string &&
+             timeStr.size() >= 5 &&
+             timeStr.size() <= 8 &&
+             timeStr.matches("^\\d{2}:\\d{2}(:\\d{2})?$");
+    }
+
+    function isValidNumberRange(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isPositiveNumberMax(val, maxVal) {
+      return (val is int || val is float) && val > 0 && val <= maxVal;
+    }
+
+    // ===============================================================
+    // Authority & Identity Lookups (O(1) via profiles/{uid})
+    // ===============================================================
+
+    function hasProfile() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/profiles/$(request.auth.uid));
+    }
+
+    function myProfileData() {
+      return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return hasProfile() && myProfileData().role == 'admin';
+    }
+
+    function hasEmployeeId() {
+      return hasProfile() &&
+             'employee_id' in myProfileData() &&
+             myProfileData().employee_id is string &&
+             myProfileData().employee_id.size() > 0;
+    }
+
+    function myEmployeeId() {
+      return myProfileData().employee_id;
+    }
+
+    function isSelfEmployee(empId) {
+      return hasEmployeeId() && myEmployeeId() == empId;
+    }
+
+    function ownsEmployeeDoc(empId) {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/employees/$(empId)) &&
+             get(/databases/$(database)/documents/employees/$(empId)).data.profile_id == request.auth.uid &&
+             get(/databases/$(database)/documents/employees/$(empId)).data.status == 'active';
+    }
+
+    function isActiveEmployee() {
+      return hasEmployeeId() && ownsEmployeeDoc(myEmployeeId());
+    }
+
+    function isAssignedToProject(projectId) {
+      return isActiveEmployee() &&
+             exists(/databases/$(database)/documents/employee_projects/$(myEmployeeId() + '__' + projectId)) &&
+             get(/databases/$(database)/documents/employee_projects/$(myEmployeeId() + '__' + projectId)).data.is_active == true;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidSystemMeta(data) {
+      return hasOnlyAllowedFields(['initialized', 'admin_uid', 'created_at']) &&
+             hasRequiredFields(['initialized', 'admin_uid', 'created_at']) &&
+             data.initialized is bool &&
+             data.initialized == true &&
+             isValidStr(data.admin_uid, 1, 128) &&
+             data.admin_uid == request.auth.uid &&
+             isValidIsoTimestamp(data.created_at);
+    }
+
+    function isValidProfile(data, uid) {
+      return hasOnlyAllowedFields([
+               'id', 'email', 'full_name', 'role', 'employee_id',
+               'avatar_url', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields(['id', 'email', 'full_name', 'role', 'created_at', 'updated_at']) &&
+             isValidStr(data.id, 1, 128) &&
+             data.id == uid &&
+             isValidEmail(data.email) &&
+             isValidStr(data.full_name, 1, 120) &&
+             data.role in ['admin', 'employee'] &&
+             (!('employee_id' in data) || data.employee_id == null || isValidStr(data.employee_id, 1, 64)) &&
+             (!('avatar_url' in data) || data.avatar_url == null || isValidAvatarUrl(data.avatar_url)) &&
+             isValidIsoTimestamp(data.created_at) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidEmployee(data, employeeId) {
+      return hasOnlyAllowedFields([
+               'id', 'profile_id', 'employee_code', 'full_name', 'email', 'phone',
+               'designation', 'joining_date', 'shift_start_time', 'shift_end_time',
+               'status', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'profile_id', 'employee_code', 'full_name', 'email', 'phone',
+               'designation', 'joining_date', 'shift_start_time', 'shift_end_time',
+               'status', 'created_at', 'updated_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == employeeId &&
+             (data.profile_id == null || isValidStr(data.profile_id, 1, 128)) &&
+             isValidStr(data.employee_code, 1, 32) &&
+             isValidStr(data.full_name, 1, 120) &&
+             isValidEmail(data.email) &&
+             isValidStr(data.phone, 1, 32) &&
+             isValidStr(data.designation, 1, 80) &&
+             isValidDateOnly(data.joining_date) &&
+             isValidTimeOnly(data.shift_start_time) &&
+             isValidTimeOnly(data.shift_end_time) &&
+             data.status in ['active', 'inactive'] &&
+             isValidIsoTimestamp(data.created_at) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidTeamRoster(data, employeeId) {
+      return hasOnlyAllowedFields([
+               'id', 'employee_code', 'full_name', 'designation',
+               'status', 'avatar_url', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'employee_code', 'full_name', 'designation', 'status', 'updated_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == employeeId &&
+             isValidStr(data.employee_code, 1, 32) &&
+             isValidStr(data.full_name, 1, 120) &&
+             isValidStr(data.designation, 1, 80) &&
+             data.status in ['active', 'inactive'] &&
+             (!('avatar_url' in data) || data.avatar_url == null || isValidAvatarUrl(data.avatar_url)) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidProject(data, projectId) {
+      return hasOnlyAllowedFields([
+               'id', 'project_code', 'name', 'client_name', 'location', 'description',
+               'estimated_tons', 'start_date', 'end_date', 'status',
+               'created_by', 'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'project_code', 'name', 'client_name', 'estimated_tons',
+               'start_date', 'status', 'created_at', 'updated_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == projectId &&
+             isValidStr(data.project_code, 1, 32) &&
+             isValidStr(data.name, 1, 160) &&
+             isValidStr(data.client_name, 1, 160) &&
+             (!('location' in data) || data.location == null || isValidStr(data.location, 0, 200)) &&
+             (!('description' in data) || data.description == null || isValidStr(data.description, 0, 2000)) &&
+             isValidNumberRange(data.estimated_tons, 0, 10000000) &&
+             isValidDateOnly(data.start_date) &&
+             (!('end_date' in data) || data.end_date == null ||
+               (isValidDateOnly(data.end_date) && data.end_date >= data.start_date)) &&
+             data.status in ['active', 'on_hold', 'completed', 'archived'] &&
+             (!('created_by' in data) || data.created_by == null || isValidStr(data.created_by, 1, 128)) &&
+             isValidIsoTimestamp(data.created_at) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidEmployeeProject(data, epId) {
+      return hasOnlyAllowedFields([
+               'id', 'employee_id', 'project_id', 'assigned_at', 'assigned_by', 'is_active'
+             ]) &&
+             hasRequiredFields([
+               'id', 'employee_id', 'project_id', 'assigned_at', 'is_active'
+             ]) &&
+             isValidStr(data.employee_id, 1, 64) &&
+             isValidStr(data.project_id, 1, 64) &&
+             data.id is string &&
+             data.id == epId &&
+             data.id == data.employee_id + '__' + data.project_id &&
+             isValidIsoTimestamp(data.assigned_at) &&
+             (!('assigned_by' in data) || data.assigned_by == null || isValidStr(data.assigned_by, 1, 128)) &&
+             data.is_active is bool;
+    }
+
+    function isValidAttendance(data, attId) {
+      return hasOnlyAllowedFields([
+               'id', 'employee_id', 'work_date', 'check_in_at', 'check_out_at',
+               'break_minutes', 'total_working_minutes', 'is_late', 'late_minutes',
+               'is_early_departure', 'early_departure_minutes', 'notes',
+               'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'employee_id', 'work_date', 'check_in_at',
+               'break_minutes', 'total_working_minutes', 'is_late', 'late_minutes',
+               'is_early_departure', 'early_departure_minutes', 'created_at', 'updated_at'
+             ]) &&
+             isValidStr(data.employee_id, 1, 64) &&
+             isValidDateOnly(data.work_date) &&
+             data.id is string &&
+             data.id == attId &&
+             data.id == data.employee_id + '__' + data.work_date &&
+             isValidIsoTimestamp(data.check_in_at) &&
+             (!('check_out_at' in data) || data.check_out_at == null || isValidIsoTimestamp(data.check_out_at)) &&
+             isValidNumberRange(data.break_minutes, 0, 480) &&
+             isValidNumberRange(data.total_working_minutes, 0, 1440) &&
+             data.is_late is bool &&
+             isValidNumberRange(data.late_minutes, 0, 1440) &&
+             data.is_early_departure is bool &&
+             isValidNumberRange(data.early_departure_minutes, 0, 1440) &&
+             (!('notes' in data) || data.notes == null || isValidStr(data.notes, 0, 500)) &&
+             isValidIsoTimestamp(data.created_at) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidProductionEntry(data, entryId) {
+      return hasOnlyAllowedFields([
+               'id', 'employee_id', 'project_id', 'project_code', 'project_name',
+               'work_date', 'tons_completed', 'category', 'description',
+               'attachment_url', 'attachment_name', 'status', 'rejection_reason',
+               'revision_number', 'submitted_at', 'reviewed_at', 'reviewed_by',
+               'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'employee_id', 'project_id', 'work_date', 'tons_completed',
+               'category', 'description', 'status', 'revision_number',
+               'submitted_at', 'created_at', 'updated_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == entryId &&
+             isValidStr(data.employee_id, 1, 64) &&
+             isValidStr(data.project_id, 1, 64) &&
+             (!('project_code' in data) || data.project_code == null || isValidStr(data.project_code, 1, 32)) &&
+             (!('project_name' in data) || data.project_name == null || isValidStr(data.project_name, 1, 160)) &&
+             isValidDateOnly(data.work_date) &&
+             isPositiveNumberMax(data.tons_completed, 500) &&
+             data.category in ['Beam', 'Column', 'Slab', 'Footing', 'Staircase', 'Other'] &&
+             isValidStr(data.description, 1, 2000) &&
+             (!('attachment_url' in data) || data.attachment_url == null || isValidUrl(data.attachment_url)) &&
+             (!('attachment_name' in data) || data.attachment_name == null || isValidStr(data.attachment_name, 0, 255)) &&
+             data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+             (!('rejection_reason' in data) || data.rejection_reason == null || isValidStr(data.rejection_reason, 0, 1000)) &&
+             data.revision_number is int &&
+             data.revision_number >= 1 &&
+             data.revision_number <= 1000 &&
+             isValidIsoTimestamp(data.submitted_at) &&
+             (!('reviewed_at' in data) || data.reviewed_at == null || isValidIsoTimestamp(data.reviewed_at)) &&
+             (!('reviewed_by' in data) || data.reviewed_by == null || isValidStr(data.reviewed_by, 1, 128)) &&
+             isValidIsoTimestamp(data.created_at) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidProductionApproval(data, approvalId) {
+      return hasOnlyAllowedFields([
+               'id', 'production_entry_id', 'employee_id', 'action',
+               'previous_status', 'new_status', 'tons_snapshot',
+               'reason', 'acted_by', 'acted_by_name', 'acted_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'production_entry_id', 'employee_id', 'action',
+               'new_status', 'tons_snapshot', 'acted_by', 'acted_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == approvalId &&
+             isValidStr(data.production_entry_id, 1, 64) &&
+             isValidStr(data.employee_id, 1, 64) &&
+             data.action in ['SUBMITTED', 'APPROVED', 'REJECTED', 'RESUBMITTED'] &&
+             (!('previous_status' in data) || data.previous_status == null ||
+               data.previous_status in ['PENDING', 'APPROVED', 'REJECTED']) &&
+             data.new_status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+             isPositiveNumberMax(data.tons_snapshot, 500) &&
+             (!('reason' in data) || data.reason == null || isValidStr(data.reason, 0, 1000)) &&
+             isValidStr(data.acted_by, 1, 128) &&
+             data.acted_by == request.auth.uid &&
+             (!('acted_by_name' in data) || data.acted_by_name == null || isValidStr(data.acted_by_name, 0, 120)) &&
+             isValidIsoTimestamp(data.acted_at);
+    }
+
+    function isValidLeaveRequest(data, leaveId) {
+      return hasOnlyAllowedFields([
+               'id', 'employee_id', 'leave_type', 'start_date', 'end_date',
+               'reason', 'status', 'admin_remarks', 'reviewed_by', 'reviewed_at',
+               'created_at', 'updated_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'employee_id', 'leave_type', 'start_date', 'end_date',
+               'reason', 'status', 'created_at', 'updated_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == leaveId &&
+             isValidStr(data.employee_id, 1, 64) &&
+             data.leave_type in ['Casual', 'Sick', 'Earned', 'Unpaid'] &&
+             isValidDateOnly(data.start_date) &&
+             isValidDateOnly(data.end_date) &&
+             data.end_date >= data.start_date &&
+             isValidStr(data.reason, 1, 1000) &&
+             data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+             (!('admin_remarks' in data) || data.admin_remarks == null || isValidStr(data.admin_remarks, 0, 1000)) &&
+             (!('reviewed_by' in data) || data.reviewed_by == null || isValidStr(data.reviewed_by, 1, 128)) &&
+             (!('reviewed_at' in data) || data.reviewed_at == null || isValidIsoTimestamp(data.reviewed_at)) &&
+             isValidIsoTimestamp(data.created_at) &&
+             isValidIsoTimestamp(data.updated_at);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasOnlyAllowedFields([
+               'id', 'actor_id', 'actor_name', 'actor_role', 'action',
+               'entity_type', 'entity_id', 'details', 'created_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'actor_id', 'actor_name', 'actor_role', 'action',
+               'entity_type', 'entity_id', 'details', 'created_at'
+             ]) &&
+             isValidStr(data.id, 1, 64) &&
+             data.id == logId &&
+             isValidStr(data.actor_id, 1, 128) &&
+             data.actor_id == request.auth.uid &&
+             isValidStr(data.actor_name, 1, 120) &&
+             data.actor_role in ['admin', 'employee'] &&
+             isValidStr(data.action, 1, 80) &&
+             isValidStr(data.entity_type, 1, 64) &&
+             isValidStr(data.entity_id, 1, 128) &&
+             data.details is map &&
+             data.details.keys().size() <= 25 &&
+             isValidIsoTimestamp(data.created_at);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. One-time workspace bootstrap metadata
+    match /system/meta {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated() &&
+                       !exists(/databases/$(database)/documents/system/meta) &&
+                       isValidSystemMeta(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // 2. User profiles (contains email PII — restricted to owner or admin)
+    match /profiles/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isValidProfile(request.resource.data, uid) && (
+        (isAdmin() && request.resource.data.role == 'employee') ||
+        (
+          isOwner(uid) &&
+          request.resource.data.role == 'admin' &&
+          !exists(/databases/$(database)/documents/system/meta) &&
+          existsAfter(/databases/$(database)/documents/system/meta) &&
+          getAfter(/databases/$(database)/documents/system/meta).data.admin_uid == uid &&
+          (!('employee_id' in request.resource.data) || request.resource.data.employee_id == null)
+        )
+      );
+      allow update: if isValidProfile(request.resource.data, uid) && (
+        (
+          isAdmin() &&
+          areImmutableFieldsUnchanged(['id', 'email', 'role', 'created_at']) &&
+          (!('employee_id' in resource.data) ||
+            !(resource.data.employee_id is string) ||
+            request.resource.data.employee_id == resource.data.employee_id)
+        ) ||
+        (
+          isOwner(uid) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['avatar_url', 'updated_at'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // 3. Private HR employee records (contains email/phone PII)
+    match /employees/{employeeId} {
+      allow read: if isAdmin() ||
+                     (isAuthenticated() && resource.data.profile_id == request.auth.uid);
+      allow create: if isAdmin() && isValidEmployee(request.resource.data, employeeId);
+      allow update: if isAdmin() &&
+                       isValidEmployee(request.resource.data, employeeId) &&
+                       areImmutableFieldsUnchanged(['id', 'employee_code', 'email', 'created_at']) &&
+                       (!(resource.data.profile_id is string) ||
+                         request.resource.data.profile_id == resource.data.profile_id);
+      allow delete: if false;
+    }
+
+    // 4. Non-PII team leaderboard roster projection
+    match /team_roster/{employeeId} {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin() && isValidTeamRoster(request.resource.data, employeeId);
+      allow update: if isValidTeamRoster(request.resource.data, employeeId) && (
+        (isAdmin() && areImmutableFieldsUnchanged(['id', 'employee_code'])) ||
+        (
+          ownsEmployeeDoc(employeeId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['avatar_url', 'updated_at'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // 5. Projects (Admin lists/reads all; active employee may get assigned projects only)
+    match /projects/{projectId} {
+      allow get: if isAdmin() || isAssignedToProject(projectId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+                       isValidProject(request.resource.data, projectId) &&
+                       (!('created_by' in request.resource.data) ||
+                         request.resource.data.created_by == null ||
+                         request.resource.data.created_by == request.auth.uid);
+      allow update: if isAdmin() &&
+                       isValidProject(request.resource.data, projectId) &&
+                       areImmutableFieldsUnchanged(['id', 'project_code', 'created_by', 'created_at']);
+      allow delete: if false;
+    }
+
+    // 6. Employee-Project assignments
+    match /employee_projects/{epId} {
+      allow read: if isAdmin() ||
+                     (hasEmployeeId() && resource.data.employee_id == myEmployeeId());
+      allow create: if isAdmin() && isValidEmployeeProject(request.resource.data, epId);
+      allow update: if isAdmin() &&
+                       isValidEmployeeProject(request.resource.data, epId) &&
+                       areImmutableFieldsUnchanged(['id', 'employee_id', 'project_id', 'assigned_at']);
+      allow delete: if isAdmin();
+    }
+
+    // 7. Attendance records
+    match /attendance/{attId} {
+      allow read: if isAdmin() ||
+                     (hasEmployeeId() && resource.data.employee_id == myEmployeeId());
+      allow create: if isValidAttendance(request.resource.data, attId) && (
+        isAdmin() ||
+        (
+          isActiveEmployee() &&
+          request.resource.data.employee_id == myEmployeeId() &&
+          (!('check_out_at' in request.resource.data) || request.resource.data.check_out_at == null) &&
+          request.resource.data.break_minutes == 30 &&
+          request.resource.data.total_working_minutes == 0 &&
+          request.resource.data.is_early_departure == false &&
+          request.resource.data.early_departure_minutes == 0 &&
+          (!('notes' in request.resource.data) || request.resource.data.notes == null)
+        )
+      );
+      allow update: if isValidAttendance(request.resource.data, attId) &&
+                       areImmutableFieldsUnchanged(['id', 'employee_id', 'work_date', 'created_at']) && (
+        isAdmin() ||
+        (
+          isActiveEmployee() &&
+          resource.data.employee_id == myEmployeeId() &&
+          resource.data.check_out_at == null &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'check_out_at',
+            'break_minutes',
+            'total_working_minutes',
+            'is_early_departure',
+            'early_departure_minutes',
+            'updated_at'
+          ])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // 8. Daily rebar production entries
+    match /production_entries/{entryId} {
+      allow read: if isAdmin() ||
+                     (isAuthenticated() && resource.data.status == 'APPROVED') ||
+                     (hasEmployeeId() && resource.data.employee_id == myEmployeeId());
+      allow create: if isActiveEmployee() &&
+                       isValidProductionEntry(request.resource.data, entryId) &&
+                       request.resource.data.employee_id == myEmployeeId() &&
+                       isAssignedToProject(request.resource.data.project_id) &&
+                       request.resource.data.status == 'PENDING' &&
+                       request.resource.data.revision_number == 1 &&
+                       (!('reviewed_at' in request.resource.data) || request.resource.data.reviewed_at == null) &&
+                       (!('reviewed_by' in request.resource.data) || request.resource.data.reviewed_by == null) &&
+                       (!('rejection_reason' in request.resource.data) || request.resource.data.rejection_reason == null);
+      allow update: if isValidProductionEntry(request.resource.data, entryId) && (
+        (
+          isActiveEmployee() &&
+          resource.data.employee_id == myEmployeeId() &&
+          resource.data.status == 'REJECTED' &&
+          request.resource.data.status == 'PENDING' &&
+          request.resource.data.revision_number == resource.data.revision_number + 1 &&
+          isAssignedToProject(request.resource.data.project_id) &&
+          (!('rejection_reason' in request.resource.data) || request.resource.data.rejection_reason == null) &&
+          (!('reviewed_at' in request.resource.data) || request.resource.data.reviewed_at == null) &&
+          (!('reviewed_by' in request.resource.data) || request.resource.data.reviewed_by == null) &&
+          areImmutableFieldsUnchanged([
+            'id', 'employee_id', 'created_at', 'attachment_url', 'attachment_name'
+          ])
+        ) ||
+        (
+          isAdmin() &&
+          !isSelfEmployee(resource.data.employee_id) &&
+          resource.data.status == 'PENDING' &&
+          request.resource.data.status in ['APPROVED', 'REJECTED'] &&
+          request.resource.data.reviewed_by == request.auth.uid &&
+          request.resource.data.reviewed_at is string &&
+          (
+            (request.resource.data.status == 'APPROVED' &&
+              (!('rejection_reason' in request.resource.data) || request.resource.data.rejection_reason == null)) ||
+            (request.resource.data.status == 'REJECTED' &&
+              isValidStr(request.resource.data.rejection_reason, 1, 1000))
+          ) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'rejection_reason', 'reviewed_at', 'reviewed_by', 'updated_at'
+          ])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // 9. Production approval audit trail (immutable)
+    match /production_approvals/{approvalId} {
+      allow read: if isAdmin() ||
+                     (hasEmployeeId() && resource.data.employee_id == myEmployeeId());
+      allow create: if isValidProductionApproval(request.resource.data, approvalId) && (
+        (
+          isActiveEmployee() &&
+          request.resource.data.employee_id == myEmployeeId() &&
+          request.resource.data.action in ['SUBMITTED', 'RESUBMITTED'] &&
+          request.resource.data.new_status == 'PENDING' &&
+          (
+            (request.resource.data.action == 'SUBMITTED' &&
+              (!('previous_status' in request.resource.data) || request.resource.data.previous_status == null)) ||
+            (request.resource.data.action == 'RESUBMITTED' &&
+              request.resource.data.previous_status == 'REJECTED')
+          ) &&
+          existsAfter(/databases/$(database)/documents/production_entries/$(request.resource.data.production_entry_id)) &&
+          getAfter(/databases/$(database)/documents/production_entries/$(request.resource.data.production_entry_id)).data.employee_id == myEmployeeId() &&
+          getAfter(/databases/$(database)/documents/production_entries/$(request.resource.data.production_entry_id)).data.status == 'PENDING'
+        ) ||
+        (
+          isAdmin() &&
+          !isSelfEmployee(request.resource.data.employee_id) &&
+          request.resource.data.action in ['APPROVED', 'REJECTED'] &&
+          request.resource.data.previous_status == 'PENDING' &&
+          request.resource.data.new_status == request.resource.data.action &&
+          (
+            request.resource.data.action != 'REJECTED' ||
+            isValidStr(request.resource.data.reason, 1, 1000)
+          ) &&
+          existsAfter(/databases/$(database)/documents/production_entries/$(request.resource.data.production_entry_id)) &&
+          getAfter(/databases/$(database)/documents/production_entries/$(request.resource.data.production_entry_id)).data.status == request.resource.data.new_status &&
+          getAfter(/databases/$(database)/documents/production_entries/$(request.resource.data.production_entry_id)).data.reviewed_by == request.auth.uid
+        )
+      );
+      allow update, delete: if false;
+    }
+
+    // 10. Employee leave requests
+    match /leave_requests/{leaveId} {
+      allow read: if isAdmin() ||
+                     (hasEmployeeId() && resource.data.employee_id == myEmployeeId());
+      allow create: if isActiveEmployee() &&
+                       isValidLeaveRequest(request.resource.data, leaveId) &&
+                       request.resource.data.employee_id == myEmployeeId() &&
+                       request.resource.data.status == 'PENDING' &&
+                       (!('admin_remarks' in request.resource.data) || request.resource.data.admin_remarks == null) &&
+                       (!('reviewed_by' in request.resource.data) || request.resource.data.reviewed_by == null) &&
+                       (!('reviewed_at' in request.resource.data) || request.resource.data.reviewed_at == null);
+      allow update: if isAdmin() &&
+                       isValidLeaveRequest(request.resource.data, leaveId) &&
+                       !isSelfEmployee(resource.data.employee_id) &&
+                       resource.data.status == 'PENDING' &&
+                       request.resource.data.status in ['APPROVED', 'REJECTED'] &&
+                       request.resource.data.reviewed_by == request.auth.uid &&
+                       request.resource.data.reviewed_at is string &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                         'status', 'admin_remarks', 'reviewed_by', 'reviewed_at', 'updated_at'
+                       ]);
+      allow delete: if false;
+    }
+
+    // 11. Workspace audit logs (strictly append-only; Admin readable only)
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAuthenticated() &&
+                       isValidAuditLog(request.resource.data, logId) &&
+                       existsAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+                       getAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.role == request.resource.data.actor_role &&
+                       getAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.full_name == request.resource.data.actor_name;
+      allow update, delete: if false;
+    }
+
+    // Default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

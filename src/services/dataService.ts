@@ -1,4 +1,34 @@
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+  type Auth,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Firestore,
+  type QuerySnapshot,
+  type WriteBatch,
+} from 'firebase/firestore';
+import {
+  firebaseAuth,
+  firestoreDb,
+  getSecondaryFirebaseAuth,
+  isFirebaseConfigured,
+} from '../lib/firebase';
 import type {
   AttendanceRecord,
   AuditLog,
@@ -93,6 +123,90 @@ function uid(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
+function requireFirebase(): { auth: Auth; db: Firestore } {
+  if (!isFirebaseConfigured || !firebaseAuth || !firestoreDb) {
+    throw new Error('Firebase is not configured.');
+  }
+  return { auth: firebaseAuth, db: firestoreDb };
+}
+
+function mapDocs<T>(snap: QuerySnapshot): T[] {
+  return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+}
+
+function toFriendlyAuthError(err: unknown): string {
+  const code = (err as { code?: string } | null)?.code ?? '';
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Invalid email or password.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists.';
+    case 'auth/weak-password':
+      return 'Password must be at least 6 characters.';
+    case 'auth/operation-not-allowed':
+      return 'Email/Password sign-in is disabled in Firebase Console (Authentication → Sign-in method).';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a moment and try again.';
+    default:
+      return err instanceof Error ? err.message : 'Authentication failed.';
+  }
+}
+
+function waitForInitialAuthUser(auth: Auth): Promise<User | null> {
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+  return new Promise((resolve) => {
+    const unsub = onAuthStateChanged(
+      auth,
+      (user) => {
+        unsub();
+        resolve(user);
+      },
+      () => {
+        unsub();
+        resolve(null);
+      }
+    );
+  });
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = stripUndefined(v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
+function queueAuditLogFirestore(
+  batch: WriteBatch,
+  db: Firestore,
+  actor: Profile,
+  action: string,
+  entityType: string,
+  entityId: string,
+  details: Record<string, unknown>
+): void {
+  const logId = uid('aud');
+  batch.set(doc(db, 'audit_logs', logId), {
+    id: logId,
+    actor_id: actor.id,
+    actor_name: actor.full_name,
+    actor_role: actor.role,
+    action,
+    entity_type: entityType,
+    entity_id: entityId,
+    details: stripUndefined(details),
+    created_at: new Date().toISOString(),
+  });
+}
+
 async function appendAuditLogDemo(
   store: DemoStore,
   actor: Profile,
@@ -114,23 +228,21 @@ async function appendAuditLogDemo(
   });
 }
 
-async function appendAuditLogSupabase(
-  actor: Profile,
-  action: string,
-  entityType: string,
-  entityId: string,
-  details: Record<string, unknown>
-): Promise<void> {
-  if (!supabase) return;
-  await supabase.from('audit_logs').insert({
-    actor_id: actor.id,
-    actor_name: actor.full_name,
-    actor_role: actor.role,
-    action,
-    entity_type: entityType,
-    entity_id: entityId,
-    details,
-  });
+async function resolveFirebaseSession(user: User, auth: Auth, db: Firestore): Promise<AuthSession | null> {
+  const profRef = doc(db, 'profiles', user.uid);
+  const profSnap = await getDoc(profRef);
+  if (!profSnap.exists()) return null;
+
+  const profile = { id: profSnap.id, ...(profSnap.data() as Omit<Profile, 'id'>) };
+  const empSnap = await getDocs(
+    query(collection(db, 'employees'), where('profile_id', '==', profile.id), limit(1))
+  );
+  const employee = empSnap.empty ? null : mapDocs<Employee>(empSnap)[0];
+  if (employee && employee.status === 'inactive') {
+    await signOut(auth);
+    return null;
+  }
+  return { profile, employee };
 }
 
 export const dataService = {
@@ -138,7 +250,7 @@ export const dataService = {
   // AUTHENTICATION
   // --------------------------------------------------------------------------
   async getSession(): Promise<AuthSession | null> {
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const raw = localStorage.getItem(DEMO_SESSION_KEY);
       if (!raw) return null;
       try {
@@ -154,37 +266,19 @@ export const dataService = {
       }
     }
 
-    const { data: authData } = await supabase.auth.getUser();
-    if (!authData.user) return null;
-
-    const { data: profile, error: profErr } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', authData.user.id)
-      .single();
-
-    if (profErr || !profile) return null;
-
-    const { data: employee } = await supabase
-      .from('employees')
-      .select('*')
-      .eq('profile_id', profile.id)
-      .maybeSingle();
-
-    if (employee && employee.status === 'inactive') {
-      await supabase.auth.signOut();
+    const { auth, db } = requireFirebase();
+    const user = await waitForInitialAuthUser(auth);
+    if (!user) return null;
+    try {
+      return await resolveFirebaseSession(user, auth, db);
+    } catch {
       return null;
     }
-
-    return {
-      profile: profile as Profile,
-      employee: (employee as Employee | null) ?? null,
-    };
   },
 
   async signIn(email: string, password: string): Promise<AuthSession> {
     const cleanEmail = email.trim().toLowerCase();
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const profile = store.profiles.find((p) => p.email.toLowerCase() === cleanEmail);
       if (!profile) {
@@ -202,32 +296,103 @@ export const dataService = {
       return { profile, employee };
     }
 
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: cleanEmail,
-      password,
-    });
-    if (error || !data.user) {
-      throw new Error(error?.message || 'Authentication failed.');
+    const { auth, db } = requireFirebase();
+    let user: User;
+    try {
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      user = cred.user;
+    } catch (err) {
+      throw new Error(toFriendlyAuthError(err));
     }
 
-    const session = await this.getSession();
+    const session = await resolveFirebaseSession(user, auth, db);
     if (!session) {
+      await signOut(auth);
       throw new Error('User profile not found or account deactivated.');
     }
     return session;
   },
 
+  async initializeWorkspaceAdmin(payload: {
+    full_name: string;
+    email: string;
+    password: string;
+  }): Promise<AuthSession> {
+    const cleanEmail = payload.email.trim().toLowerCase();
+    const cleanName = payload.full_name.trim();
+    if (!cleanName || !cleanEmail || payload.password.length < 6) {
+      throw new Error('Full name, valid email, and password (min 6 characters) are required.');
+    }
+    const { auth, db } = requireFirebase();
+
+    let user: User;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, payload.password);
+      user = cred.user;
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === 'auth/email-already-in-use') {
+        try {
+          const cred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
+          user = cred.user;
+        } catch (signInErr) {
+          throw new Error(toFriendlyAuthError(signInErr));
+        }
+      } else {
+        throw new Error(toFriendlyAuthError(err));
+      }
+    }
+
+    const metaRef = doc(db, 'system', 'meta');
+    const metaSnap = await getDoc(metaRef);
+    if (metaSnap.exists()) {
+      const existing = await resolveFirebaseSession(user, auth, db);
+      if (existing && existing.profile.role === 'admin') {
+        return existing;
+      }
+      await signOut(auth);
+      throw new Error('Workspace admin already exists. Please sign in or contact your administrator.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const profile: Profile = {
+      id: user.uid,
+      email: cleanEmail,
+      full_name: cleanName,
+      role: 'admin',
+      employee_id: null,
+      avatar_url: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(metaRef, {
+      initialized: true,
+      admin_uid: user.uid,
+      created_at: nowIso,
+    });
+    batch.set(doc(db, 'profiles', user.uid), profile);
+    queueAuditLogFirestore(batch, db, profile, 'WORKSPACE_INITIALIZED', 'profiles', user.uid, {
+      email: cleanEmail,
+    });
+    await batch.commit();
+
+    return { profile, employee: null };
+  },
+
   async signOut(): Promise<void> {
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       localStorage.removeItem(DEMO_SESSION_KEY);
       return;
     }
-    await supabase.auth.signOut();
+    const { auth } = requireFirebase();
+    await signOut(auth);
   },
 
   async updateProfileAvatar(session: AuthSession, avatarUrl: string | null): Promise<Profile> {
     const nowIso = new Date().toISOString();
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.profiles.findIndex((p) => p.id === session.profile.id);
       if (idx === -1) throw new Error('Profile not found.');
@@ -244,18 +409,28 @@ export const dataService = {
       return updated;
     }
 
-    const { data, error } = await supabase
-      .from('profiles')
-      .update({ avatar_url: avatarUrl })
-      .eq('id', session.profile.id)
-      .select()
-      .single();
-
-    if (error || !data) throw new Error(error?.message || 'Failed to update profile picture.');
-    await appendAuditLogSupabase(session.profile, 'PROFILE_AVATAR_UPDATED', 'profiles', data.id, {
+    const { db } = requireFirebase();
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'profiles', session.profile.id), {
+      avatar_url: avatarUrl,
+      updated_at: nowIso,
+    });
+    if (session.employee) {
+      batch.update(doc(db, 'team_roster', session.employee.id), {
+        avatar_url: avatarUrl,
+        updated_at: nowIso,
+      });
+    }
+    queueAuditLogFirestore(batch, db, session.profile, 'PROFILE_AVATAR_UPDATED', 'profiles', session.profile.id, {
       has_avatar: Boolean(avatarUrl),
     });
-    return data as Profile;
+    await batch.commit();
+
+    return {
+      ...session.profile,
+      avatar_url: avatarUrl,
+      updated_at: nowIso,
+    };
   },
 
   // --------------------------------------------------------------------------
@@ -265,7 +440,7 @@ export const dataService = {
     const isAdmin = session.profile.role === 'admin';
     const empId = session.employee?.id;
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       if (isAdmin) {
         return {
@@ -297,42 +472,124 @@ export const dataService = {
           myEntryIds.has(pa.production_entry_id)
         ),
         leaveRequests: store.leave_requests.filter((l) => l.employee_id === empId),
-        auditLogs: [], // Employees cannot view system audit logs
+        auditLogs: [],
       };
     }
 
-    // Supabase RLS enforces row isolation automatically
+    const { db } = requireFirebase();
+
+    if (isAdmin) {
+      const [
+        empSnap,
+        projSnap,
+        epSnap,
+        attSnap,
+        prodSnap,
+        paSnap,
+        lvSnap,
+        audSnap,
+      ] = await Promise.all([
+        getDocs(query(collection(db, 'employees'), orderBy('employee_code', 'asc'))),
+        getDocs(query(collection(db, 'projects'), orderBy('project_code', 'asc'))),
+        getDocs(collection(db, 'employee_projects')),
+        getDocs(query(collection(db, 'attendance'), orderBy('work_date', 'desc'))),
+        getDocs(query(collection(db, 'production_entries'), orderBy('submitted_at', 'desc'))),
+        getDocs(query(collection(db, 'production_approvals'), orderBy('acted_at', 'desc'))),
+        getDocs(query(collection(db, 'leave_requests'), orderBy('created_at', 'desc'))),
+        getDocs(query(collection(db, 'audit_logs'), orderBy('created_at', 'desc'), limit(200))),
+      ]);
+
+      return {
+        employees: mapDocs<Employee>(empSnap),
+        projects: mapDocs<Project>(projSnap),
+        employeeProjects: mapDocs<EmployeeProject>(epSnap),
+        attendance: mapDocs<AttendanceRecord>(attSnap),
+        productionEntries: mapDocs<ProductionEntry>(prodSnap).map((e) => ({
+          ...e,
+          tons_completed: Number(e.tons_completed),
+        })),
+        productionApprovals: mapDocs<ProductionApproval>(paSnap),
+        leaveRequests: mapDocs<LeaveRequest>(lvSnap),
+        auditLogs: mapDocs<AuditLog>(audSnap),
+      };
+    }
+
+    if (!empId) {
+      return {
+        employees: [],
+        projects: [],
+        employeeProjects: [],
+        attendance: [],
+        productionEntries: [],
+        productionApprovals: [],
+        leaveRequests: [],
+        auditLogs: [],
+      };
+    }
+
     const [
-      empRes,
-      projRes,
-      epRes,
-      attRes,
-      prodRes,
-      paRes,
-      lvRes,
-      audRes,
+      empSnap,
+      epSnap,
+      attSnap,
+      prodSnap,
+      paSnap,
+      lvSnap,
     ] = await Promise.all([
-      supabase.from('employees').select('*').order('employee_code', { ascending: true }),
-      supabase.from('projects').select('*').order('project_code', { ascending: true }),
-      supabase.from('employee_projects').select('*'),
-      supabase.from('attendance').select('*').order('work_date', { ascending: false }),
-      supabase.from('production_entries').select('*').order('submitted_at', { ascending: false }),
-      supabase.from('production_approvals').select('*').order('acted_at', { ascending: false }),
-      supabase.from('leave_requests').select('*').order('created_at', { ascending: false }),
-      isAdmin
-        ? supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(200)
-        : Promise.resolve({ data: [], error: null }),
+      getDocs(query(collection(db, 'employees'), where('profile_id', '==', session.profile.id))),
+      getDocs(query(collection(db, 'employee_projects'), where('employee_id', '==', empId))),
+      getDocs(
+        query(
+          collection(db, 'attendance'),
+          where('employee_id', '==', empId),
+          orderBy('work_date', 'desc')
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'production_entries'),
+          where('employee_id', '==', empId),
+          orderBy('submitted_at', 'desc')
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'production_approvals'),
+          where('employee_id', '==', empId),
+          orderBy('acted_at', 'desc')
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'leave_requests'),
+          where('employee_id', '==', empId),
+          orderBy('created_at', 'desc')
+        )
+      ),
     ]);
 
+    const employeeProjects = mapDocs<EmployeeProject>(epSnap);
+    const activeProjIds = Array.from(
+      new Set(employeeProjects.filter((ep) => ep.is_active).map((ep) => ep.project_id))
+    );
+
+    const projSnaps = await Promise.all(activeProjIds.map((id) => getDoc(doc(db, 'projects', id))));
+    const projects = projSnaps
+      .filter((s) => s.exists())
+      .map((s) => ({ id: s.id, ...(s.data() as Omit<Project, 'id'>) }))
+      .sort((a, b) => a.project_code.localeCompare(b.project_code));
+
     return {
-      employees: (empRes.data ?? []) as Employee[],
-      projects: (projRes.data ?? []) as Project[],
-      employeeProjects: (epRes.data ?? []) as EmployeeProject[],
-      attendance: (attRes.data ?? []) as AttendanceRecord[],
-      productionEntries: (prodRes.data ?? []) as ProductionEntry[],
-      productionApprovals: (paRes.data ?? []) as ProductionApproval[],
-      leaveRequests: (lvRes.data ?? []) as LeaveRequest[],
-      auditLogs: (audRes.data ?? []) as AuditLog[],
+      employees: mapDocs<Employee>(empSnap),
+      projects,
+      employeeProjects,
+      attendance: mapDocs<AttendanceRecord>(attSnap),
+      productionEntries: mapDocs<ProductionEntry>(prodSnap).map((e) => ({
+        ...e,
+        tons_completed: Number(e.tons_completed),
+      })),
+      productionApprovals: mapDocs<ProductionApproval>(paSnap),
+      leaveRequests: mapDocs<LeaveRequest>(lvSnap),
+      auditLogs: [],
     };
   },
 
@@ -340,7 +597,7 @@ export const dataService = {
   // TEAM PRODUCTIVITY LEADERBOARD (APPROVED PRODUCTION ONLY, NO PRIVATE PII)
   // --------------------------------------------------------------------------
   async fetchTeamLeaderboardData(): Promise<TeamLeaderboardData> {
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const projMap = new Map(store.projects.map((p) => [p.id, p]));
       const profMap = new Map(store.profiles.map((p) => [p.id, p]));
@@ -374,21 +631,34 @@ export const dataService = {
       return { roster, approvedEntries };
     }
 
-    const [rosterRes, prodRes] = await Promise.all([
-      supabase.rpc('get_team_roster'),
-      supabase.rpc('get_team_approved_production'),
+    const { db } = requireFirebase();
+    const [rosterSnap, approvedSnap] = await Promise.all([
+      getDocs(query(collection(db, 'team_roster'), where('status', '==', 'active'))),
+      getDocs(
+        query(
+          collection(db, 'production_entries'),
+          where('status', '==', 'APPROVED'),
+          orderBy('work_date', 'desc')
+        )
+      ),
     ]);
 
-    if (rosterRes.error) throw new Error(rosterRes.error.message);
-    if (prodRes.error) throw new Error(prodRes.error.message);
+    const roster = mapDocs<TeamRosterMember>(rosterSnap).sort((a, b) =>
+      a.employee_code.localeCompare(b.employee_code)
+    );
 
-    return {
-      roster: (rosterRes.data ?? []) as TeamRosterMember[],
-      approvedEntries: ((prodRes.data ?? []) as TeamApprovedEntry[]).map((row) => ({
-        ...row,
-        tons_completed: Number(row.tons_completed),
-      })),
-    };
+    const approvedEntries: TeamApprovedEntry[] = mapDocs<ProductionEntry>(approvedSnap).map((row) => ({
+      id: row.id,
+      employee_id: row.employee_id,
+      project_id: row.project_id,
+      project_code: row.project_code ?? 'PRJ',
+      project_name: row.project_name ?? 'Project',
+      work_date: row.work_date,
+      tons_completed: Number(row.tons_completed),
+      category: row.category,
+    }));
+
+    return { roster, approvedEntries };
   },
 
   // --------------------------------------------------------------------------
@@ -400,7 +670,7 @@ export const dataService = {
     const nowIso = new Date().toISOString();
     const { isLate, lateMinutes } = computeLateArrival(nowIso, session.employee.shift_start_time);
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const existing = store.attendance.find(
         (a) => a.employee_id === session.employee!.id && a.work_date === today
@@ -433,36 +703,48 @@ export const dataService = {
       return record;
     }
 
-    const { data: existing } = await supabase
-      .from('attendance')
-      .select('id')
-      .eq('employee_id', session.employee.id)
-      .eq('work_date', today)
-      .maybeSingle();
+    const { db } = requireFirebase();
+    const docId = `${session.employee.id}__${today}`;
+    const attRef = doc(db, 'attendance', docId);
 
-    if (existing) {
-      throw new Error('Duplicate check-in prevented: you have already checked in today.');
-    }
-
-    const { data, error } = await supabase
-      .from('attendance')
-      .insert({
-        employee_id: session.employee.id,
-        work_date: today,
-        check_in_at: nowIso,
-        break_minutes: 30,
-        is_late: isLate,
-        late_minutes: lateMinutes,
-      })
-      .select()
-      .single();
-
-    if (error || !data) throw new Error(error?.message || 'Check-in failed.');
-    await appendAuditLogSupabase(session.profile, 'ATTENDANCE_CHECK_IN', 'attendance', data.id, {
+    const record: AttendanceRecord = {
+      id: docId,
+      employee_id: session.employee.id,
       work_date: today,
+      check_in_at: nowIso,
+      check_out_at: null,
+      break_minutes: 30,
+      total_working_minutes: 0,
       is_late: isLate,
+      late_minutes: lateMinutes,
+      is_early_departure: false,
+      early_departure_minutes: 0,
+      notes: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    await runTransaction(db, async (tx) => {
+      const existing = await tx.get(attRef);
+      if (existing.exists()) {
+        throw new Error('Duplicate check-in prevented: you have already checked in today.');
+      }
+      tx.set(attRef, record);
+      const logId = uid('aud');
+      tx.set(doc(db, 'audit_logs', logId), {
+        id: logId,
+        actor_id: session.profile.id,
+        actor_name: session.profile.full_name,
+        actor_role: session.profile.role,
+        action: 'ATTENDANCE_CHECK_IN',
+        entity_type: 'attendance',
+        entity_id: docId,
+        details: { work_date: today, is_late: isLate, late_minutes: lateMinutes },
+        created_at: nowIso,
+      });
     });
-    return data as AttendanceRecord;
+
+    return record;
   },
 
   async checkOut(session: AuthSession, attendanceId: string, breakMinutes: number): Promise<AttendanceRecord> {
@@ -473,7 +755,7 @@ export const dataService = {
     const nowIso = new Date().toISOString();
     const { isEarly, earlyMinutes } = computeEarlyDeparture(nowIso, session.employee.shift_end_time);
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.attendance.findIndex(
         (a) => a.id === attendanceId && a.employee_id === session.employee!.id
@@ -505,40 +787,66 @@ export const dataService = {
       return updated;
     }
 
-    const { data: rec } = await supabase
-      .from('attendance')
-      .select('*')
-      .eq('id', attendanceId)
-      .eq('employee_id', session.employee.id)
-      .single();
+    const { db } = requireFirebase();
+    const attRef = doc(db, 'attendance', attendanceId);
 
-    if (!rec) throw new Error('Attendance record not found.');
-    if (rec.check_out_at) throw new Error('You have already checked out for today.');
+    const updated = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(attRef);
+      if (!snap.exists()) throw new Error('Attendance record not found.');
+      const rec = { id: snap.id, ...(snap.data() as Omit<AttendanceRecord, 'id'>) };
+      if (rec.employee_id !== session.employee!.id) throw new Error('Unauthorized.');
+      if (rec.check_out_at) throw new Error('You have already checked out for today.');
 
-    const { data, error } = await supabase
-      .from('attendance')
-      .update({
+      const elapsedMins = Math.floor(
+        (new Date(nowIso).getTime() - new Date(rec.check_in_at).getTime()) / 60000
+      );
+      const totalWorkingMinutes = Math.max(0, elapsedMins - breakMinutes);
+
+      const next: AttendanceRecord = {
+        ...rec,
         check_out_at: nowIso,
         break_minutes: breakMinutes,
+        total_working_minutes: totalWorkingMinutes,
         is_early_departure: isEarly,
         early_departure_minutes: earlyMinutes,
-      })
-      .eq('id', attendanceId)
-      .select()
-      .single();
+        updated_at: nowIso,
+      };
 
-    if (error || !data) throw new Error(error?.message || 'Check-out failed.');
-    await appendAuditLogSupabase(session.profile, 'ATTENDANCE_CHECK_OUT', 'attendance', data.id, {
-      break_minutes: breakMinutes,
+      tx.update(attRef, {
+        check_out_at: nowIso,
+        break_minutes: breakMinutes,
+        total_working_minutes: totalWorkingMinutes,
+        is_early_departure: isEarly,
+        early_departure_minutes: earlyMinutes,
+        updated_at: nowIso,
+      });
+
+      const logId = uid('aud');
+      tx.set(doc(db, 'audit_logs', logId), {
+        id: logId,
+        actor_id: session.profile.id,
+        actor_name: session.profile.full_name,
+        actor_role: session.profile.role,
+        action: 'ATTENDANCE_CHECK_OUT',
+        entity_type: 'attendance',
+        entity_id: attendanceId,
+        details: { total_working_minutes: totalWorkingMinutes, break_minutes: breakMinutes },
+        created_at: nowIso,
+      });
+
+      return next;
     });
-    return data as AttendanceRecord;
+
+    return updated;
   },
 
   async updateBreakMinutes(session: AuthSession, attendanceId: string, breakMinutes: number): Promise<void> {
     if (breakMinutes < 0 || breakMinutes > 480) {
       throw new Error('Break minutes must be between 0 and 480.');
     }
-    if (!isSupabaseConfigured || !supabase) {
+    const nowIso = new Date().toISOString();
+
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.attendance.findIndex((a) => a.id === attendanceId);
       if (idx === -1) throw new Error('Record not found.');
@@ -557,17 +865,33 @@ export const dataService = {
         ...rec,
         break_minutes: breakMinutes,
         total_working_minutes: totalWorkingMinutes,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       };
       saveDemoStore(store);
       return;
     }
 
-    const { error } = await supabase
-      .from('attendance')
-      .update({ break_minutes: breakMinutes })
-      .eq('id', attendanceId);
-    if (error) throw new Error(error.message);
+    const { db } = requireFirebase();
+    const attRef = doc(db, 'attendance', attendanceId);
+    const snap = await getDoc(attRef);
+    if (!snap.exists()) throw new Error('Record not found.');
+    const rec = snap.data() as AttendanceRecord;
+    if (session.profile.role !== 'admin' && rec.employee_id !== session.employee?.id) {
+      throw new Error('Unauthorized.');
+    }
+    let totalWorkingMinutes = rec.total_working_minutes;
+    if (rec.check_out_at) {
+      const elapsedMins = Math.floor(
+        (new Date(rec.check_out_at).getTime() - new Date(rec.check_in_at).getTime()) / 60000
+      );
+      totalWorkingMinutes = Math.max(0, elapsedMins - breakMinutes);
+    }
+
+    await updateDoc(attRef, {
+      break_minutes: breakMinutes,
+      total_working_minutes: totalWorkingMinutes,
+      updated_at: nowIso,
+    });
   },
 
   // --------------------------------------------------------------------------
@@ -591,7 +915,7 @@ export const dataService = {
     }
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const entry: ProductionEntry = {
         id: uid('prod'),
@@ -613,6 +937,7 @@ export const dataService = {
       store.production_approvals.unshift({
         id: uid('pa'),
         production_entry_id: entry.id,
+        employee_id: entry.employee_id,
         action: 'SUBMITTED',
         previous_status: null,
         new_status: 'PENDING',
@@ -630,39 +955,57 @@ export const dataService = {
       return entry;
     }
 
-    const { data, error } = await supabase
-      .from('production_entries')
-      .insert({
-        employee_id: session.employee.id,
-        project_id: payload.project_id,
-        work_date: payload.work_date,
-        tons_completed: payload.tons_completed,
-        category: payload.category,
-        description: payload.description.trim(),
-        attachment_name: payload.attachment_name || null,
-        attachment_url: payload.attachment_url || null,
-        status: 'PENDING',
-      })
-      .select()
-      .single();
+    const { db } = requireFirebase();
+    const projSnap = await getDoc(doc(db, 'projects', payload.project_id));
+    const proj = projSnap.exists() ? (projSnap.data() as Project) : null;
 
-    if (error || !data) throw new Error(error?.message || 'Failed to submit production.');
+    const entryId = uid('prod');
+    const approvalId = uid('pa');
+    const entry: ProductionEntry = {
+      id: entryId,
+      employee_id: session.employee.id,
+      project_id: payload.project_id,
+      project_code: proj?.project_code ?? 'PRJ',
+      project_name: proj?.name ?? 'Project',
+      work_date: payload.work_date,
+      tons_completed: Number(payload.tons_completed),
+      category: payload.category,
+      description: payload.description.trim(),
+      attachment_name: payload.attachment_name ?? null,
+      attachment_url: payload.attachment_url ?? null,
+      status: 'PENDING',
+      rejection_reason: null,
+      revision_number: 1,
+      submitted_at: nowIso,
+      reviewed_at: null,
+      reviewed_by: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
 
-    await supabase.from('production_approvals').insert({
-      production_entry_id: data.id,
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'production_entries', entryId), entry);
+    batch.set(doc(db, 'production_approvals', approvalId), {
+      id: approvalId,
+      production_entry_id: entryId,
+      employee_id: session.employee.id,
       action: 'SUBMITTED',
       previous_status: null,
       new_status: 'PENDING',
-      tons_snapshot: data.tons_completed,
+      tons_snapshot: entry.tons_completed,
+      reason: null,
       acted_by: session.profile.id,
+      acted_by_name: session.profile.full_name,
+      acted_at: nowIso,
     });
-
-    await appendAuditLogSupabase(session.profile, 'PRODUCTION_SUBMITTED', 'production_entries', data.id, {
-      tons: data.tons_completed,
-      category: data.category,
+    queueAuditLogFirestore(batch, db, session.profile, 'PRODUCTION_SUBMITTED', 'production_entries', entryId, {
+      tons: entry.tons_completed,
+      category: entry.category,
+      work_date: entry.work_date,
     });
+    await batch.commit();
 
-    return data as ProductionEntry;
+    return entry;
   },
 
   async resubmitRejectedProduction(
@@ -682,7 +1025,7 @@ export const dataService = {
     }
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.production_entries.findIndex(
         (e) => e.id === entryId && e.employee_id === session.employee!.id
@@ -712,6 +1055,7 @@ export const dataService = {
       store.production_approvals.unshift({
         id: uid('pa'),
         production_entry_id: updated.id,
+        employee_id: updated.employee_id,
         action: 'RESUBMITTED',
         previous_status: 'REJECTED',
         new_status: 'PENDING',
@@ -729,37 +1073,77 @@ export const dataService = {
       return updated;
     }
 
-    const { data, error } = await supabase
-      .from('production_entries')
-      .update({
-        project_id: payload.project_id,
-        work_date: payload.work_date,
-        tons_completed: payload.tons_completed,
-        category: payload.category,
-        description: payload.description.trim(),
-        status: 'PENDING',
-      })
-      .eq('id', entryId)
-      .eq('employee_id', session.employee.id)
-      .select()
-      .single();
+    const { db } = requireFirebase();
+    const entryRef = doc(db, 'production_entries', entryId);
+    const [snap, projSnap] = await Promise.all([
+      getDoc(entryRef),
+      getDoc(doc(db, 'projects', payload.project_id)),
+    ]);
 
-    if (error || !data) throw new Error(error?.message || 'Resubmission failed.');
+    if (!snap.exists()) throw new Error('Production entry not found.');
+    const existing = { id: snap.id, ...(snap.data() as Omit<ProductionEntry, 'id'>) };
+    if (existing.employee_id !== session.employee.id) throw new Error('Unauthorized.');
+    if (existing.status !== 'REJECTED') {
+      throw new Error('Only REJECTED entries can be corrected and resubmitted.');
+    }
 
-    await supabase.from('production_approvals').insert({
-      production_entry_id: data.id,
+    const proj = projSnap.exists() ? (projSnap.data() as Project) : null;
+    const updated: ProductionEntry = {
+      ...existing,
+      project_id: payload.project_id,
+      project_code: proj?.project_code ?? existing.project_code ?? 'PRJ',
+      project_name: proj?.name ?? existing.project_name ?? 'Project',
+      work_date: payload.work_date,
+      tons_completed: Number(payload.tons_completed),
+      category: payload.category,
+      description: payload.description.trim(),
+      status: 'PENDING',
+      rejection_reason: null,
+      reviewed_at: null,
+      reviewed_by: null,
+      revision_number: existing.revision_number + 1,
+      submitted_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const approvalId = uid('pa');
+    const batch = writeBatch(db);
+    batch.update(entryRef, {
+      project_id: updated.project_id,
+      project_code: updated.project_code,
+      project_name: updated.project_name,
+      work_date: updated.work_date,
+      tons_completed: updated.tons_completed,
+      category: updated.category,
+      description: updated.description,
+      status: 'PENDING',
+      rejection_reason: null,
+      reviewed_at: null,
+      reviewed_by: null,
+      revision_number: updated.revision_number,
+      submitted_at: nowIso,
+      updated_at: nowIso,
+    });
+    batch.set(doc(db, 'production_approvals', approvalId), {
+      id: approvalId,
+      production_entry_id: updated.id,
+      employee_id: updated.employee_id,
       action: 'RESUBMITTED',
       previous_status: 'REJECTED',
       new_status: 'PENDING',
-      tons_snapshot: data.tons_completed,
+      tons_snapshot: updated.tons_completed,
+      reason: `Revision #${updated.revision_number}`,
       acted_by: session.profile.id,
+      acted_by_name: session.profile.full_name,
+      acted_at: nowIso,
     });
-
-    await appendAuditLogSupabase(session.profile, 'PRODUCTION_RESUBMITTED', 'production_entries', data.id, {
-      tons: data.tons_completed,
+    queueAuditLogFirestore(batch, db, session.profile, 'PRODUCTION_RESUBMITTED', 'production_entries', updated.id, {
+      revision: updated.revision_number,
+      tons: updated.tons_completed,
     });
+    await batch.commit();
 
-    return data as ProductionEntry;
+    return updated;
   },
 
   async reviewProduction(
@@ -776,7 +1160,7 @@ export const dataService = {
     }
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.production_entries.findIndex((e) => e.id === entryId);
       if (idx === -1) throw new Error('Production entry not found.');
@@ -797,6 +1181,7 @@ export const dataService = {
       store.production_approvals.unshift({
         id: uid('pa'),
         production_entry_id: updated.id,
+        employee_id: updated.employee_id,
         action: decision,
         previous_status: existing.status,
         new_status: decision,
@@ -821,46 +1206,59 @@ export const dataService = {
       return updated;
     }
 
-    const { data: existing } = await supabase
-      .from('production_entries')
-      .select('*')
-      .eq('id', entryId)
-      .single();
-    if (!existing) throw new Error('Production entry not found.');
+    const { db } = requireFirebase();
+    const entryRef = doc(db, 'production_entries', entryId);
+    const snap = await getDoc(entryRef);
+    if (!snap.exists()) throw new Error('Production entry not found.');
+    const existing = { id: snap.id, ...(snap.data() as Omit<ProductionEntry, 'id'>) };
 
-    const { data, error } = await supabase
-      .from('production_entries')
-      .update({
-        status: decision,
-        rejection_reason: decision === 'REJECTED' ? reason!.trim() : null,
-        reviewed_at: nowIso,
-        reviewed_by: session.profile.id,
-      })
-      .eq('id', entryId)
-      .select()
-      .single();
+    if (session.employee && existing.employee_id === session.employee.id) {
+      throw new Error('Self-approval is strictly prohibited.');
+    }
 
-    if (error || !data) throw new Error(error?.message || 'Review update failed.');
+    const updated: ProductionEntry = {
+      ...existing,
+      status: decision,
+      rejection_reason: decision === 'REJECTED' ? reason!.trim() : null,
+      reviewed_at: nowIso,
+      reviewed_by: session.profile.id,
+      updated_at: nowIso,
+    };
 
-    await supabase.from('production_approvals').insert({
-      production_entry_id: data.id,
+    const approvalId = uid('pa');
+    const batch = writeBatch(db);
+    batch.update(entryRef, {
+      status: decision,
+      rejection_reason: updated.rejection_reason,
+      reviewed_at: nowIso,
+      reviewed_by: session.profile.id,
+      updated_at: nowIso,
+    });
+    batch.set(doc(db, 'production_approvals', approvalId), {
+      id: approvalId,
+      production_entry_id: updated.id,
+      employee_id: updated.employee_id,
       action: decision,
       previous_status: existing.status,
       new_status: decision,
-      tons_snapshot: data.tons_completed,
+      tons_snapshot: updated.tons_completed,
       reason: decision === 'REJECTED' ? reason!.trim() : null,
       acted_by: session.profile.id,
+      acted_by_name: session.profile.full_name,
+      acted_at: nowIso,
     });
-
-    await appendAuditLogSupabase(
+    queueAuditLogFirestore(
+      batch,
+      db,
       session.profile,
       decision === 'APPROVED' ? 'PRODUCTION_APPROVED' : 'PRODUCTION_REJECTED',
       'production_entries',
-      data.id,
-      { tons: data.tons_completed, reason: reason?.trim() || null }
+      updated.id,
+      { tons: updated.tons_completed, reason: reason?.trim() || null }
     );
+    await batch.commit();
 
-    return data as ProductionEntry;
+    return updated;
   },
 
   // --------------------------------------------------------------------------
@@ -883,10 +1281,11 @@ export const dataService = {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
     const nowIso = new Date().toISOString();
     const cleanEmail = payload.email.trim().toLowerCase();
+    const cleanCode = payload.employee_code.trim().toUpperCase();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
-      if (store.employees.some((e) => e.employee_code === payload.employee_code.trim())) {
+      if (store.employees.some((e) => e.employee_code === cleanCode)) {
         throw new Error('Employee ID already exists.');
       }
       if (store.employees.some((e) => e.email.toLowerCase() === cleanEmail)) {
@@ -904,7 +1303,7 @@ export const dataService = {
       const emp: Employee = {
         id: uid('emp'),
         profile_id: profileId,
-        employee_code: payload.employee_code.trim().toUpperCase(),
+        employee_code: cleanCode,
         full_name: payload.full_name.trim(),
         email: cleanEmail,
         phone: payload.phone.trim(),
@@ -927,44 +1326,99 @@ export const dataService = {
       return emp;
     }
 
-    const { data, error } = await supabase
-      .from('employees')
-      .insert({
-        employee_code: payload.employee_code.trim().toUpperCase(),
-        full_name: payload.full_name.trim(),
-        email: cleanEmail,
-        phone: payload.phone.trim(),
-        designation: payload.designation.trim(),
-        joining_date: payload.joining_date,
-        shift_start_time: payload.shift_start_time,
-        shift_end_time: payload.shift_end_time,
-        status: 'active',
-      })
-      .select()
-      .single();
+    const { db } = requireFirebase();
+    const [dupCode, dupEmail] = await Promise.all([
+      getDocs(query(collection(db, 'employees'), where('employee_code', '==', cleanCode), limit(1))),
+      getDocs(query(collection(db, 'employees'), where('email', '==', cleanEmail), limit(1))),
+    ]);
+    if (!dupCode.empty) throw new Error('Employee ID already exists.');
+    if (!dupEmail.empty) throw new Error('Email already exists.');
 
-    if (error || !data) throw new Error(error?.message || 'Failed to create employee.');
-    await appendAuditLogSupabase(session.profile, 'EMPLOYEE_CREATED', 'employees', data.id, {
-      employee_code: data.employee_code,
+    // Provision Firebase Auth login via isolated secondary Auth app so Admin stays signed in
+    const secondaryAuth = getSecondaryFirebaseAuth();
+    let profileId: string;
+    try {
+      const cred = await createUserWithEmailAndPassword(
+        secondaryAuth,
+        cleanEmail,
+        payload.password?.trim() || 'Employee@123'
+      );
+      profileId = cred.user.uid;
+      await signOut(secondaryAuth);
+    } catch (err) {
+      throw new Error(toFriendlyAuthError(err));
+    }
+
+    const empId = uid('emp');
+    const profile: Profile = {
+      id: profileId,
+      email: cleanEmail,
+      full_name: payload.full_name.trim(),
+      role: 'employee',
+      employee_id: empId,
+      avatar_url: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    const emp: Employee = {
+      id: empId,
+      profile_id: profileId,
+      employee_code: cleanCode,
+      full_name: payload.full_name.trim(),
+      email: cleanEmail,
+      phone: payload.phone.trim(),
+      designation: payload.designation.trim(),
+      joining_date: payload.joining_date,
+      shift_start_time: payload.shift_start_time,
+      shift_end_time: payload.shift_end_time,
+      status: 'active',
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    const rosterEntry: TeamRosterMember & { updated_at: string } = {
+      id: empId,
+      employee_code: cleanCode,
+      full_name: emp.full_name,
+      designation: emp.designation,
+      status: 'active',
+      avatar_url: null,
+      updated_at: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'profiles', profileId), profile);
+    batch.set(doc(db, 'employees', empId), emp);
+    batch.set(doc(db, 'team_roster', empId), rosterEntry);
+    queueAuditLogFirestore(batch, db, session.profile, 'EMPLOYEE_CREATED', 'employees', empId, {
+      employee_code: cleanCode,
+      full_name: emp.full_name,
     });
-    return data as Employee;
+    await batch.commit();
+
+    return emp;
   },
 
   async updateEmployee(
     session: AuthSession,
     employeeId: string,
-    updates: Partial<Pick<Employee, 'full_name' | 'phone' | 'designation' | 'joining_date' | 'shift_start_time' | 'shift_end_time' | 'status'>>
+    updates: Partial<
+      Pick<
+        Employee,
+        'full_name' | 'phone' | 'designation' | 'joining_date' | 'shift_start_time' | 'shift_end_time' | 'status'
+      >
+    >
   ): Promise<Employee> {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
+    const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.employees.findIndex((e) => e.id === employeeId);
       if (idx === -1) throw new Error('Employee not found.');
       const updated: Employee = {
         ...store.employees[idx],
         ...updates,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       };
       store.employees[idx] = updated;
       await appendAuditLogDemo(store, session.profile, 'EMPLOYEE_UPDATED', 'employees', employeeId, {
@@ -974,16 +1428,56 @@ export const dataService = {
       return updated;
     }
 
-    const { data, error } = await supabase
-      .from('employees')
-      .update(updates)
-      .eq('id', employeeId)
-      .select()
-      .single();
+    const { db } = requireFirebase();
+    const empRef = doc(db, 'employees', employeeId);
+    const snap = await getDoc(empRef);
+    if (!snap.exists()) throw new Error('Employee not found.');
+    const existing = { id: snap.id, ...(snap.data() as Omit<Employee, 'id'>) };
 
-    if (error || !data) throw new Error(error?.message || 'Failed to update employee.');
-    await appendAuditLogSupabase(session.profile, 'EMPLOYEE_UPDATED', 'employees', employeeId, { updates });
-    return data as Employee;
+    const cleanUpdates = stripUndefined({
+      ...updates,
+      ...('full_name' in updates && updates.full_name !== undefined
+        ? { full_name: updates.full_name.trim() }
+        : {}),
+      ...('phone' in updates && updates.phone !== undefined ? { phone: updates.phone.trim() } : {}),
+      ...('designation' in updates && updates.designation !== undefined
+        ? { designation: updates.designation.trim() }
+        : {}),
+    });
+
+    const updated: Employee = {
+      ...existing,
+      ...cleanUpdates,
+      updated_at: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.update(empRef, { ...cleanUpdates, updated_at: nowIso });
+    batch.set(
+      doc(db, 'team_roster', employeeId),
+      {
+        id: employeeId,
+        employee_code: updated.employee_code,
+        full_name: updated.full_name,
+        designation: updated.designation,
+        status: updated.status,
+        updated_at: nowIso,
+      },
+      { merge: true }
+    );
+    if (updated.profile_id && updates.full_name) {
+      batch.set(
+        doc(db, 'profiles', updated.profile_id),
+        { full_name: updated.full_name, updated_at: nowIso },
+        { merge: true }
+      );
+    }
+    queueAuditLogFirestore(batch, db, session.profile, 'EMPLOYEE_UPDATED', 'employees', employeeId, {
+      updates,
+    });
+    await batch.commit();
+
+    return updated;
   },
 
   // --------------------------------------------------------------------------
@@ -1006,15 +1500,16 @@ export const dataService = {
   ): Promise<Project> {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
     const nowIso = new Date().toISOString();
+    const cleanCode = payload.project_code.trim().toUpperCase();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
-      if (store.projects.some((p) => p.project_code === payload.project_code.trim().toUpperCase())) {
+      if (store.projects.some((p) => p.project_code === cleanCode)) {
         throw new Error('Project code already exists.');
       }
       const proj: Project = {
         id: uid('proj'),
-        project_code: payload.project_code.trim().toUpperCase(),
+        project_code: cleanCode,
         name: payload.name.trim(),
         client_name: payload.client_name.trim(),
         location: payload.location?.trim() || null,
@@ -1046,40 +1541,49 @@ export const dataService = {
       return proj;
     }
 
-    const { data, error } = await supabase
-      .from('projects')
-      .insert({
-        project_code: payload.project_code.trim().toUpperCase(),
-        name: payload.name.trim(),
-        client_name: payload.client_name.trim(),
-        location: payload.location?.trim() || null,
-        description: payload.description?.trim() || null,
-        estimated_tons: payload.estimated_tons,
-        start_date: payload.start_date,
-        end_date: payload.end_date || null,
-        status: payload.status,
-        created_by: session.profile.id,
-      })
-      .select()
-      .single();
+    const { db } = requireFirebase();
+    const dupProj = await getDocs(
+      query(collection(db, 'projects'), where('project_code', '==', cleanCode), limit(1))
+    );
+    if (!dupProj.empty) throw new Error('Project code already exists.');
 
-    if (error || !data) throw new Error(error?.message || 'Failed to create project.');
+    const projId = uid('proj');
+    const proj: Project = {
+      id: projId,
+      project_code: cleanCode,
+      name: payload.name.trim(),
+      client_name: payload.client_name.trim(),
+      location: payload.location?.trim() || null,
+      description: payload.description?.trim() || null,
+      estimated_tons: Number(payload.estimated_tons) || 0,
+      start_date: payload.start_date,
+      end_date: payload.end_date || null,
+      status: payload.status,
+      created_by: session.profile.id,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
 
-    if (payload.assigned_employee_ids.length > 0) {
-      await supabase.from('employee_projects').insert(
-        payload.assigned_employee_ids.map((empId) => ({
-          employee_id: empId,
-          project_id: data.id,
-          assigned_by: session.profile.id,
-          is_active: true,
-        }))
-      );
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'projects', projId), proj);
+    for (const empId of payload.assigned_employee_ids) {
+      const epId = `${empId}__${projId}`;
+      batch.set(doc(db, 'employee_projects', epId), {
+        id: epId,
+        employee_id: empId,
+        project_id: projId,
+        assigned_at: nowIso,
+        assigned_by: session.profile.id,
+        is_active: true,
+      });
     }
-
-    await appendAuditLogSupabase(session.profile, 'PROJECT_CREATED', 'projects', data.id, {
-      project_code: data.project_code,
+    queueAuditLogFirestore(batch, db, session.profile, 'PROJECT_CREATED', 'projects', projId, {
+      project_code: cleanCode,
+      name: proj.name,
     });
-    return data as Project;
+    await batch.commit();
+
+    return proj;
   },
 
   async updateProjectAndAssignments(
@@ -1096,7 +1600,7 @@ export const dataService = {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.projects.findIndex((p) => p.id === projectId);
       if (idx === -1) throw new Error('Project not found.');
@@ -1123,23 +1627,49 @@ export const dataService = {
       return;
     }
 
-    const { error } = await supabase.from('projects').update(updates).eq('id', projectId);
-    if (error) throw new Error(error.message);
+    const { db } = requireFirebase();
+    const cleanUpdates = stripUndefined({
+      ...updates,
+      ...('name' in updates && updates.name !== undefined ? { name: updates.name.trim() } : {}),
+      ...('client_name' in updates && updates.client_name !== undefined
+        ? { client_name: updates.client_name.trim() }
+        : {}),
+      ...('location' in updates ? { location: updates.location?.trim() || null } : {}),
+      ...('description' in updates ? { description: updates.description?.trim() || null } : {}),
+      ...('end_date' in updates ? { end_date: updates.end_date || null } : {}),
+    });
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'projects', projectId), {
+      ...cleanUpdates,
+      updated_at: nowIso,
+    });
 
     if (assignedEmployeeIds) {
-      await supabase.from('employee_projects').delete().eq('project_id', projectId);
-      if (assignedEmployeeIds.length > 0) {
-        await supabase.from('employee_projects').insert(
-          assignedEmployeeIds.map((empId) => ({
-            employee_id: empId,
-            project_id: projectId,
-            assigned_by: session.profile.id,
-            is_active: true,
-          }))
-        );
+      const existingEps = await getDocs(
+        query(collection(db, 'employee_projects'), where('project_id', '==', projectId))
+      );
+      for (const epDoc of existingEps.docs) {
+        batch.delete(epDoc.ref);
+      }
+      for (const empId of assignedEmployeeIds) {
+        const epId = `${empId}__${projectId}`;
+        batch.set(doc(db, 'employee_projects', epId), {
+          id: epId,
+          employee_id: empId,
+          project_id: projectId,
+          assigned_at: nowIso,
+          assigned_by: session.profile.id,
+          is_active: true,
+        });
       }
     }
-    await appendAuditLogSupabase(session.profile, 'PROJECT_UPDATED', 'projects', projectId, { updates });
+
+    queueAuditLogFirestore(batch, db, session.profile, 'PROJECT_UPDATED', 'projects', projectId, {
+      updates: cleanUpdates,
+      assigned_count: assignedEmployeeIds?.length ?? null,
+    });
+    await batch.commit();
   },
 
   async assignEmployeeToProject(
@@ -1150,7 +1680,7 @@ export const dataService = {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const exists = store.employee_projects.find(
         (ep) => ep.employee_id === employeeId && ep.project_id === projectId
@@ -1175,22 +1705,26 @@ export const dataService = {
       return;
     }
 
-    const { error } = await supabase
-      .from('employee_projects')
-      .upsert(
-        {
-          employee_id: employeeId,
-          project_id: projectId,
-          assigned_by: session.profile.id,
-          is_active: true,
-        },
-        { onConflict: 'employee_id,project_id' }
-      );
-    if (error) throw new Error(error.message);
-    await appendAuditLogSupabase(session.profile, 'PROJECT_EMPLOYEE_ASSIGNED', 'employee_projects', projectId, {
+    const { db } = requireFirebase();
+    const epId = `${employeeId}__${projectId}`;
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, 'employee_projects', epId),
+      {
+        id: epId,
+        employee_id: employeeId,
+        project_id: projectId,
+        assigned_at: nowIso,
+        assigned_by: session.profile.id,
+        is_active: true,
+      },
+      { merge: true }
+    );
+    queueAuditLogFirestore(batch, db, session.profile, 'PROJECT_EMPLOYEE_ASSIGNED', 'employee_projects', projectId, {
       employee_id: employeeId,
       project_id: projectId,
     });
+    await batch.commit();
   },
 
   async removeEmployeeFromProject(
@@ -1200,7 +1734,7 @@ export const dataService = {
   ): Promise<void> {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       store.employee_projects = store.employee_projects.filter(
         (ep) => !(ep.employee_id === employeeId && ep.project_id === projectId)
@@ -1213,16 +1747,15 @@ export const dataService = {
       return;
     }
 
-    const { error } = await supabase
-      .from('employee_projects')
-      .delete()
-      .eq('employee_id', employeeId)
-      .eq('project_id', projectId);
-    if (error) throw new Error(error.message);
-    await appendAuditLogSupabase(session.profile, 'PROJECT_EMPLOYEE_REMOVED', 'employee_projects', projectId, {
+    const { db } = requireFirebase();
+    const epId = `${employeeId}__${projectId}`;
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'employee_projects', epId));
+    queueAuditLogFirestore(batch, db, session.profile, 'PROJECT_EMPLOYEE_REMOVED', 'employee_projects', projectId, {
       employee_id: employeeId,
       project_id: projectId,
     });
+    await batch.commit();
   },
 
   async correctAttendance(
@@ -1230,9 +1763,9 @@ export const dataService = {
     payload: {
       attendanceId?: string;
       employeeId: string;
-      workDate: string; // YYYY-MM-DD
-      checkInTime: string; // HH:mm
-      checkOutTime?: string; // HH:mm
+      workDate: string;
+      checkInTime: string;
+      checkOutTime?: string;
       breakMinutes: number;
       reason: string;
     }
@@ -1258,7 +1791,7 @@ export const dataService = {
 
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const emp = store.employees.find((e) => e.id === payload.employeeId);
       if (!emp) throw new Error('Employee not found.');
@@ -1330,46 +1863,60 @@ export const dataService = {
       return saved;
     }
 
-    const { data: emp } = await supabase
-      .from('employees')
-      .select('employee_code, shift_start_time, shift_end_time')
-      .eq('id', payload.employeeId)
-      .single();
+    const { db } = requireFirebase();
+    const empSnap = await getDoc(doc(db, 'employees', payload.employeeId));
+    if (!empSnap.exists()) throw new Error('Employee not found.');
+    const emp = empSnap.data() as Employee;
 
-    if (!emp) throw new Error('Employee not found.');
     const late = computeLateArrival(checkInIso, emp.shift_start_time);
     const early = checkOutIso
       ? computeEarlyDeparture(checkOutIso, emp.shift_end_time)
       : { isEarly: false, earlyMinutes: 0 };
 
-    const { data, error } = await supabase
-      .from('attendance')
-      .upsert(
-        {
-          employee_id: payload.employeeId,
-          work_date: payload.workDate,
-          check_in_at: checkInIso,
-          check_out_at: checkOutIso,
-          break_minutes: payload.breakMinutes,
-          is_late: late.isLate,
-          late_minutes: late.lateMinutes,
-          is_early_departure: early.isEarly,
-          early_departure_minutes: early.earlyMinutes,
-          notes: payload.reason.trim(),
-        },
-        { onConflict: 'employee_id,work_date' }
-      )
-      .select()
-      .single();
+    const totalWorkingMinutes = checkOutIso
+      ? Math.max(
+          0,
+          Math.floor((new Date(checkOutIso).getTime() - new Date(checkInIso).getTime()) / 60000) -
+            payload.breakMinutes
+        )
+      : 0;
 
-    if (error || !data) throw new Error(error?.message || 'Failed to correct attendance.');
+    const docId = payload.attendanceId || `${payload.employeeId}__${payload.workDate}`;
+    const existingSnap = await getDoc(doc(db, 'attendance', docId));
+    const createdAt = existingSnap.exists()
+      ? ((existingSnap.data() as AttendanceRecord).created_at ?? nowIso)
+      : nowIso;
 
-    await appendAuditLogSupabase(session.profile, 'ATTENDANCE_CORRECTED', 'attendance', data.id, {
+    const saved: AttendanceRecord = {
+      id: docId,
+      employee_id: payload.employeeId,
+      work_date: payload.workDate,
+      check_in_at: checkInIso,
+      check_out_at: checkOutIso,
+      break_minutes: payload.breakMinutes,
+      total_working_minutes: totalWorkingMinutes,
+      is_late: late.isLate,
+      late_minutes: late.lateMinutes,
+      is_early_departure: early.isEarly,
+      early_departure_minutes: early.earlyMinutes,
+      notes: payload.reason.trim(),
+      created_at: createdAt,
+      updated_at: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'attendance', docId), saved, { merge: true });
+    queueAuditLogFirestore(batch, db, session.profile, 'ATTENDANCE_CORRECTED', 'attendance', docId, {
       employee_code: emp.employee_code,
       work_date: payload.workDate,
+      check_in: payload.checkInTime,
+      check_out: payload.checkOutTime || null,
+      break_minutes: payload.breakMinutes,
       reason: payload.reason.trim(),
     });
-    return data as AttendanceRecord;
+    await batch.commit();
+
+    return saved;
   },
 
   // --------------------------------------------------------------------------
@@ -1390,7 +1937,7 @@ export const dataService = {
     }
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const lv: LeaveRequest = {
         id: uid('lv'),
@@ -1413,24 +1960,33 @@ export const dataService = {
       return lv;
     }
 
-    const { data, error } = await supabase
-      .from('leave_requests')
-      .insert({
-        employee_id: session.employee.id,
-        leave_type: payload.leave_type,
-        start_date: payload.start_date,
-        end_date: payload.end_date,
-        reason: payload.reason.trim(),
-        status: 'PENDING',
-      })
-      .select()
-      .single();
+    const { db } = requireFirebase();
+    const lvId = uid('lv');
+    const lv: LeaveRequest = {
+      id: lvId,
+      employee_id: session.employee.id,
+      leave_type: payload.leave_type,
+      start_date: payload.start_date,
+      end_date: payload.end_date,
+      reason: payload.reason.trim(),
+      status: 'PENDING',
+      admin_remarks: null,
+      reviewed_by: null,
+      reviewed_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
 
-    if (error || !data) throw new Error(error?.message || 'Failed to submit leave request.');
-    await appendAuditLogSupabase(session.profile, 'LEAVE_SUBMITTED', 'leave_requests', data.id, {
-      leave_type: data.leave_type,
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'leave_requests', lvId), lv);
+    queueAuditLogFirestore(batch, db, session.profile, 'LEAVE_SUBMITTED', 'leave_requests', lvId, {
+      leave_type: lv.leave_type,
+      start_date: lv.start_date,
+      end_date: lv.end_date,
     });
-    return data as LeaveRequest;
+    await batch.commit();
+
+    return lv;
   },
 
   async reviewLeaveRequest(
@@ -1442,7 +1998,7 @@ export const dataService = {
     if (session.profile.role !== 'admin') throw new Error('Unauthorized.');
     const nowIso = new Date().toISOString();
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       const store = loadDemoStore();
       const idx = store.leave_requests.findIndex((l) => l.id === leaveId);
       if (idx === -1) throw new Error('Leave request not found.');
@@ -1466,23 +2022,24 @@ export const dataService = {
       return;
     }
 
-    const { error } = await supabase
-      .from('leave_requests')
-      .update({
-        status,
-        admin_remarks: remarks?.trim() || null,
-        reviewed_by: session.profile.id,
-        reviewed_at: nowIso,
-      })
-      .eq('id', leaveId);
-
-    if (error) throw new Error(error.message);
-    await appendAuditLogSupabase(
+    const { db } = requireFirebase();
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'leave_requests', leaveId), {
+      status,
+      admin_remarks: remarks?.trim() || null,
+      reviewed_by: session.profile.id,
+      reviewed_at: nowIso,
+      updated_at: nowIso,
+    });
+    queueAuditLogFirestore(
+      batch,
+      db,
       session.profile,
       status === 'APPROVED' ? 'LEAVE_APPROVED' : 'LEAVE_REJECTED',
       'leave_requests',
       leaveId,
       { remarks: remarks?.trim() || null }
     );
+    await batch.commit();
   },
 };

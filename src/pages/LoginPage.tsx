@@ -2,12 +2,14 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertCircle, ArrowRight } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { isFirebaseConfigured, firebaseProjectId } from '../lib/firebase';
 
 export function LoginPage() {
-  const { signIn } = useApp();
+  const { signIn, initializeWorkspaceAdmin } = useApp();
   const navigate = useNavigate();
 
+  const [mode, setMode] = useState<'signin' | 'setup'>('signin');
+  const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -18,7 +20,10 @@ export function LoginPage() {
     setError('');
     setLoading(true);
     try {
-      const session = await signIn(email, password);
+      const session =
+        mode === 'setup'
+          ? await initializeWorkspaceAdmin({ full_name: fullName, email, password })
+          : await signIn(email, password);
       navigate(session.profile.role === 'admin' ? '/admin' : '/employee', { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
@@ -59,7 +64,7 @@ export function LoginPage() {
             </p>
           </div>
 
-          {!isSupabaseConfigured && (
+          {!isFirebaseConfigured && (
             <div className="rounded-lg bg-[#F8FAFC] border border-[#E5E7EB] p-3 text-xs space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-[#111827]">Demo Workspace</span>
@@ -86,6 +91,25 @@ export function LoginPage() {
             </div>
           )}
 
+          {isFirebaseConfigured && (
+            <div className="flex items-center justify-between rounded-lg bg-[#F8FAFC] border border-[#E5E7EB] px-3 py-2 text-[11px]">
+              <span className="text-[#64748B]">
+                Firebase:{' '}
+                <strong className="font-mono text-[#111827]">{firebaseProjectId}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode((m) => (m === 'signin' ? 'setup' : 'signin'));
+                  setError('');
+                }}
+                className="font-medium text-[#2563EB] hover:underline"
+              >
+                {mode === 'signin' ? 'First-time admin setup' : 'Back to sign in'}
+              </button>
+            </div>
+          )}
+
           {error && (
             <div className="flex items-start gap-2 rounded-md bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs text-[#DC2626]">
               <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
@@ -94,6 +118,20 @@ export function LoginPage() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-3.5">
+            {mode === 'setup' && (
+              <div>
+                <label className="block text-xs font-medium text-[#111827] mb-1">Admin Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Rajesh Sharma"
+                  className="w-full px-3 min-h-[42px] rounded-lg border border-[#E5E7EB] bg-white text-sm text-[#111827] placeholder-[#94A3B8] focus:outline-none focus:border-[#2563EB] transition-colors"
+                />
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-[#111827] mb-1">Email</label>
               <input
@@ -111,6 +149,7 @@ export function LoginPage() {
               <input
                 type="password"
                 required
+                minLength={mode === 'setup' ? 6 : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
@@ -123,7 +162,15 @@ export function LoginPage() {
               disabled={loading}
               className="w-full flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-lg bg-[#111827] hover:bg-black text-white text-xs font-medium transition-colors disabled:opacity-50"
             >
-              <span>{loading ? 'Signing in...' : 'Continue'}</span>
+              <span>
+                {loading
+                  ? mode === 'setup'
+                    ? 'Creating admin...'
+                    : 'Signing in...'
+                  : mode === 'setup'
+                    ? 'Create Workspace Admin'
+                    : 'Continue'}
+              </span>
               {!loading && <ArrowRight className="w-3.5 h-3.5" />}
             </button>
           </form>

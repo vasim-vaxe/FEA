@@ -1,29 +1,31 @@
-# RebarFlow — Rebar Detailing Employee Attendance & Productivity Management System
+# Falah — Rebar Detailing Employee Attendance & Productivity Management System
 
-Enterprise web application built with **React 19, Vite, TypeScript, Tailwind CSS 4, Recharts, Lucide React, and Supabase (PostgreSQL + Auth + RLS)**.
+Enterprise web application built with **React 19, Vite, TypeScript, Tailwind CSS 4, Recharts, Lucide React, and Firebase (Authentication + Cloud Firestore + Hosting)**.
 
 ## Key Features
 
-- **Role-Based Access Control (Admin & Employee)** enforced in both UI routing and Supabase PostgreSQL Row Level Security (RLS).
+- **Role-Based Access Control (Admin & Employee)** enforced in UI routing, Cloud Firestore queries, and [`firestore.rules`](./firestore.rules).
 - **Attendance Management (`Asia/Kolkata` IST)**:
   - Check-in / Check-out with automatic IST timestamping.
-  - Duplicate check-in prevention (`UNIQUE (employee_id, work_date)`).
+  - Duplicate check-in prevention (`attendance/{employee_id}__{work_date}`).
   - Break time management, late arrival detection, and early departure tracking.
 - **Rebar Detailing Production Management (Metric Tons)**:
-  - Employees can submit multiple production entries per day across different assigned projects.
+  - Employees can submit multiple production entries per day across assigned projects.
   - Work categories: `Beam`, `Column`, `Slab`, `Footing`, `Staircase`, `Other`.
   - All submissions start as `PENDING`.
   - Employees can correct and resubmit `REJECTED` entries with automatic revision tracking (`revision_number`).
   - Approved entries are locked against silent edits.
-- **Admin Production Approval Queue**:
+- **Admin Production Approval Queue & Immutable Audit Trail**:
   - Approve or reject with mandatory rejection reason.
-  - Immutable `production_approvals` and `audit_logs` trail.
+  - Immutable `production_approvals` and `audit_logs` history.
 - **Accurate Productivity Calculation**:
   - `Productivity per hour = Total approved tons / Actual working hours`
-  - Working hours are deduplicated per `(employee_id, work_date)` so working on multiple projects in a single day **never double-counts working hours**.
-  - Pending and rejected tons are excluded from official approved totals.
+  - Working hours are deduplicated per `(employee_id, work_date)` so working on multiple projects in one day never double-counts hours.
+  - Pending and rejected tons are excluded from official approved totals and team rankings.
+- **Team Productivity Leaderboard**:
+  - Reads non-PII `team_roster` and approved production totals only — personal HR details and attendance records remain isolated.
 - **Reports & Exports**:
-  - 8 built-in reports (Daily/Monthly Attendance, Employee/Project Production, Daily/Monthly Tons, Productivity per Hour, Pending Approvals) with **Excel (.xlsx)** and **PDF (.pdf)** export.
+  - 8 built-in reports with **Excel (.xlsx)** and **PDF (.pdf)** export.
 
 ---
 
@@ -41,16 +43,17 @@ Enterprise web application built with **React 19, Vite, TypeScript, Tailwind CSS
 
 ---
 
-## Connecting Supabase (Production Backend)
+## Firebase Setup & Deployment (`falah-fea`)
 
-1. Create a new project in [Supabase](https://supabase.com).
-2. Open the **SQL Editor** in your Supabase Dashboard and execute the entire contents of [`supabase/schema.sql`](./supabase/schema.sql). This creates:
-   - `profiles`, `employees`, `projects`, `employee_projects`, `attendance`, `production_entries`, `production_approvals`, `leave_requests`, `audit_logs`
-   - Indexes, constraints, triggers (`guard_production_entry_update`), and Row Level Security (RLS) policies.
-3. Copy `.env.example` to `.env` and set your project URL and **anon** key (never put `service_role` in frontend code):
-   ```env
-   VITE_SUPABASE_URL=https://your-project-ref.supabase.co
-   VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
+1. Copy `.env.example` to `.env` and populate your Firebase Web App credentials (`VITE_FIREBASE_*`).
+2. Ensure **Email/Password** authentication is enabled in Firebase Console → Authentication → Sign-in method.
+3. Deploy Firestore Security Rules and Composite Indexes:
+   ```bash
+   npx -y firebase-tools@latest deploy --only firestore
    ```
-4. Create users in **Supabase Authentication > Users** and insert matching rows in `public.profiles` (with `role = 'admin'` or `'employee'`) and `public.employees` (linked via `profile_id`).
-5. Restart `npm run dev` — the top bar will display **Supabase Connected**.
+4. Build and deploy to Firebase Hosting:
+   ```bash
+   npm run build
+   npx -y firebase-tools@latest deploy --only hosting
+   ```
+5. Open the app login screen and select **First-time admin setup** to create your initial Workspace Administrator account (`system/meta` locks bootstrap after the first admin is created). Admins can then add employee accounts directly in **Employees**.
